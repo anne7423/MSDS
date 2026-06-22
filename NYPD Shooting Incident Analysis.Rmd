@@ -1,0 +1,271 @@
+---
+title: "NYPD Shooting Incident Analysis"
+author: "Andrew Nelson"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+The purpose of this report is to explore shooting incident data in New York City from 2006 to 2025, analyzing trends over time, and providing a predictive model that may be used for future use.
+
+
+```{r libraries, message=FALSE, warning=FALSE}
+library(MASS)
+library(tidyverse)
+library(lubridate)
+library(zoo)
+library(broom)
+```
+
+
+```{r load data, message=FALSE}
+shootings <- read.csv("https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv?accessType=DOWNLOAD")
+```
+
+
+# Data Cleaning
+
+```{r cleaning, message=FALSE}
+shootings_clean <- shootings %>%
+  mutate(
+    OCCUR_DATE = mdy(OCCUR_DATE),
+    Month_Date = floor_date(OCCUR_DATE, "month")
+  ) %>%
+  dplyr::select(
+    OCCUR_DATE,
+    Month_Date,
+    BORO
+  )
+```
+
+```{r summary}
+summary(shootings_clean)
+```
+# Exploratory Analysis
+
+## Monthly Shooting Incidents
+
+```{r monthly, message=FALSE, warning=FALSE}
+monthly_counts <- shootings_clean %>%
+  count(Month_Date)
+
+monthly_counts <- monthly_counts %>%
+  mutate(
+    shootings_ma12 = rollmean(
+      n,
+      k = 12,
+      fill = NA,
+      align = "right"
+    )
+  )
+
+ggplot(monthly_counts,
+       aes(x = Month_Date)) +
+  geom_line(
+    aes(
+      y = n,
+      color = "Monthly Count"
+    ),
+    alpha = 0.4
+  ) +
+  geom_line(
+    aes(
+      y = shootings_ma12,
+      color = "12-Month Moving Average"
+    ),
+    linewidth = 1
+  ) +
+  scale_color_manual(
+    values = c(
+      "Monthly Count" = "gray50",
+      "12-Month Moving Average" = "black"
+    ),
+    name = NULL
+  ) +
+  labs(
+    title = "Monthly NYPD Shooting Incidents",
+    subtitle = "12-Month Moving Average",
+    x = "Month",
+    y = "Number of Incidents"
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.direction = "horizontal"
+  )
+```
+
+### Interpretation
+
+The monthly time series shows substantial variation in shootings over time. The 12-month moving average smooths short-term fluctuations by averaging the current month and previous eleven months. This reveals a long-term decline in shootings throughout much of the 2010s, an increase around 2020–2021, and a decline in more recent years.
+
+# Geographic Distribution of Shootings
+
+## Borough Share of Shootings Over Time
+
+```{r borough, message=FALSE, warning=FALSE}
+monthly_boro <- shootings_clean %>%
+  count(Month_Date, BORO)
+
+all_months <- expand_grid(
+  Month_Date = seq(
+    min(monthly_boro$Month_Date),
+    max(monthly_boro$Month_Date),
+    by = "month"
+  ),
+  BORO = unique(monthly_boro$BORO)
+)
+
+monthly_boro <- all_months %>%
+  left_join(monthly_boro,
+            by = c("Month_Date", "BORO")) %>%
+  mutate(
+    n = replace_na(n, 0)
+  ) %>%
+  arrange(BORO, Month_Date)
+
+monthly_boro_roll <- monthly_boro %>%
+  group_by(BORO) %>%
+  mutate(
+    shootings_12mo = zoo::rollsum(
+      n,
+      k = 12,
+      fill = NA,
+      align = "right"
+    )
+  ) %>%
+  ungroup()
+
+monthly_boro_roll <- monthly_boro_roll %>%
+  group_by(Month_Date) %>%
+  mutate(
+    pct_12mo = 100 * shootings_12mo / sum(shootings_12mo, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+ggplot(
+  monthly_boro_roll,
+  aes(
+    x = Month_Date,
+    y = pct_12mo,
+    color = BORO
+  )
+) +
+  geom_line(linewidth = 1) +
+  labs(
+    title = "12-Month Rolling Percentage of NYC Shootings by Borough",
+    x = "Month",
+    y = "Percent of Shootings in Previous 12 Months",
+    color = "Borough"
+  )
+
+
+```
+
+### Interpretation
+
+The 12-month rolling percentage is used to highlight long-term shifts in the distribution of shootings while reducing seasonality and month-to-month variability. This figure shows each borough's the 12-month rolling share of all shooting incidents over time. Brooklyn had consistently accounted for the largest proportion of shootings up to the the past few years, when the rolling percentage has been overtaken by the Bronx. Staten Island contributes the fewest incidents, with the rolling percentage of events remaining below 5%.
+
+# Statistical Model
+
+## Negative Binomial Regression of Monthly Shooting Counts
+
+Monthly shooting counts are count data and often exhibit over-dispersion, where the variance exceeds the mean. Because these data display this characteristic, a Negative Binomial regression is an appropriate modelling technique.
+
+```{r model}
+model_data <- monthly_counts %>%
+  mutate(
+    Month_Index = row_number(),
+    Month = factor(month(Month_Date))
+  )
+
+nb_model <- glm.nb(
+  n ~ Month_Index + Month,
+  data = model_data
+)
+
+summary(nb_model)
+```
+
+## Model Coefficients
+
+```{r coefficients}
+tidy(
+  nb_model,
+  exponentiate = TRUE,
+  conf.int = TRUE
+)
+```
+
+### Predicted Trend
+
+```{r model plot, message=FALSE, warning=FALSE}
+model_data <- model_data %>%
+  mutate(
+    predicted = predict(
+      nb_model,
+      type = "response"
+    )
+  )
+
+ggplot(model_data,
+       aes(x = Month_Date)) +
+  geom_line(
+    aes(
+      y = n,
+      color = "Observed"
+    ),
+    alpha = 0.4
+  ) +
+  geom_line(
+    aes(
+      y = predicted,
+      color = "Negative Binomial Model"
+    ),
+    linewidth = 0.7
+  ) +
+  scale_color_manual(
+    values = c(
+      "Observed" = "gray50",
+      "Negative Binomial Model" = "blue"
+    ),
+    name = NULL
+  ) +
+  labs(
+    title = "Observed and Predicted Monthly Shootings",
+    x = "Month",
+    y = "Number of Shootings"
+  )  +
+  theme(
+    legend.position = "bottom",
+    legend.direction = "horizontal"
+  )
+```
+
+
+### Interpretation
+
+The Negative Binomial regression models monthly shooting counts as a function of time and seasonality. The variable `Month_Index` captures long-term trends in shootings over the study period, while the month indicators account for recurring seasonal patterns.
+
+
+# Limitations and Potential Bias
+
+The dataset only contains incidents reported to and recorded by the NYPD. Unreported shootings are not represented. Differences in police presence across neighborhoods may influence detection, reporting, and recording of incidents. Several victim and perpetrator characteristics contain missing or unknown values, which may affect demographic analyses. This analysis uses raw incident counts and percentages. Boroughs differ substantially in population size, meaning higher counts do not necessarily imply higher per-capita risk. The Negative Binomial regression includes both time and month-of-year effects but excludes many potentially important predictors such as economic conditions, policing strategies, demographic changes, neighborhood characteristics, and major policy interventions. Consequently, the model identifies associations and trends rather than causal relationships. Changes in reporting procedures, policing policies, and social conditions over time may affect observed trends independently of actual changes in violence.
+
+# Conclusion
+
+This analysis examined nearly two decades of NYPD shooting incidents.
+
+Key findings:
+
+- Monthly shootings generally declined during much of the 2010s.
+- Shooting incidents increased during 2020–2021 and subsequently declined.
+- Brooklyn and the Bronx consistently accounted for the largest shares of shootings.
+- A Negative Binomial regression confirmed a significant long-term temporal trend in monthly shooting counts while accounting for seasonality.
+- Results should be interpreted cautiously due to reporting bias, missing data, and omitted variables.
+
+Future analyses could incorporate population-adjusted rates, neighborhood-level characteristics, seasonal decomposition, and spatial analysis to better understand patterns of gun violence in New York City.
