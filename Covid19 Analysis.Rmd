@@ -1,0 +1,263 @@
+---
+title: "COVID-19 US Death Analysis"
+author: "Andrew Nelson"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This report analyzes US COVID-19 death data from January 2020 to March 2023, examining trends over time and modeling daily death counts.
+
+```{r libraries, message=FALSE, warning=FALSE}
+library(MASS)
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(broom)
+```
+
+```{r load data, message=FALSE}
+deaths_raw <- read_csv("https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/time_series_covid19_deaths_US.csv")
+```
+
+
+# Data Cleaning
+
+```{r cleaning, message=FALSE}
+# County-level deaths with population
+county_deaths <- deaths_raw %>%
+  dplyr::select(county = Admin2, state = Province_State,
+                population = Population, matches("^\\d")) %>%
+  pivot_longer(
+    -c(county, state, population),
+    names_to  = "date_raw",
+    values_to = "deaths"
+  ) %>%
+  mutate(date = mdy(date_raw)) %>%
+  dplyr::select(county, state, population, date, deaths)
+
+# State-level deaths (for national rollup)
+deaths <- deaths_raw %>%
+  dplyr::select(state = Province_State, matches("^\\d")) %>%
+  pivot_longer(
+    -state,
+    names_to  = "date_raw",
+    values_to = "deaths"
+  ) %>%
+  mutate(date = mdy(date_raw)) %>%
+  dplyr::select(state, date, deaths) %>%
+  group_by(state, date) %>%
+  summarise(deaths = sum(deaths, na.rm = TRUE), .groups = "drop")
+
+national <- deaths %>%
+  group_by(date) %>%
+  summarise(deaths = sum(deaths), .groups = "drop") %>%
+  mutate(
+    new_deaths  = pmax(deaths - lag(deaths, default = 0), 0),
+    rolling_avg = zoo::rollmean(new_deaths, k = 7, fill = NA, align = "right")
+  ) %>%
+  dplyr::select(date, new_deaths, rolling_avg)
+```
+
+```{r summary}
+summary(national)
+```
+
+
+# Exploratory Analysis
+
+## Daily New Deaths with 7-Day Moving Average
+
+```{r daily deaths, message=FALSE, warning=FALSE}
+ggplot(national,
+       aes(x = date)) +
+  geom_line(
+    aes(
+      y     = new_deaths,
+      color = "Daily Deaths"
+    ),
+    alpha = 0.4,
+    linewidth = 0.4
+  ) +
+  geom_line(
+    aes(
+      y     = rolling_avg,
+      color = "7-Day Moving Average"
+    ),
+    linewidth = 0.7
+  ) +
+  scale_color_manual(
+    values = c(
+      "Daily Deaths"         = "gray40",
+      "7-Day Moving Average" = "gray20"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  scale_x_date(
+    breaks      = seq(as.Date("2020-01-01"), as.Date("2023-07-01"), by = "6 months"),
+    date_labels = "%b %Y"
+  ) +
+  labs(
+    title    = "US Daily COVID-19 Deaths",
+    subtitle = "7-Day Moving Average",
+    x        = "Date",
+    y        = "Daily Deaths"
+  ) +
+  theme(
+    legend.position   = "bottom",
+    legend.direction  = "horizontal"
+  )
+```
+
+### Interpretation
+
+The 7-day moving average reveals the initial wave of deaths in the spring of 2020, a peak in daily deaths in January 2021, then two spikes in autumn 2021 and early 2022, followed by a steady decline through the start of 2023.
+
+## Highest and Lowest COVID-19 Deaths per Capita by County
+
+```{r top counties, message=FALSE, warning=FALSE}
+county_snapshot <- county_deaths %>%
+  filter(
+    date       == max(date),
+    population >= 1000000
+  ) %>%
+  mutate(
+    label         = paste0(county, ", ", state),
+    deaths_per_1k = deaths / population * 1000
+  )
+
+top5    <- slice_max(county_snapshot, deaths_per_1k, n = 5) %>% mutate(group = "Highest")
+bottom5 <- slice_min(county_snapshot, deaths_per_1k, n = 5) %>% mutate(group = "Lowest")
+
+combined <- bind_rows(top5, bottom5) %>%
+  mutate(group = factor(group, levels = c("Highest", "Lowest")))
+
+ggplot(combined,
+       aes(x = reorder(label, -deaths_per_1k), y = deaths_per_1k, fill = group)) +
+  geom_col() +
+  scale_fill_manual(
+    values = c("Highest" = "red4", "Lowest" = "blue4"),
+    name   = NULL
+  ) +
+  scale_y_continuous(labels = label_number(accuracy = 0.1)) +
+  labs(
+    title    = "Counties with Highest and Lowest COVID-19 Deaths per Capita",
+    subtitle = "Counties with population ≥ 1 million  |  As of March 2023  |  Johns Hopkins CSSE",
+    x        = NULL,
+    y        = "Deaths per 1,000 Residents"
+  ) +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1),
+    legend.position  = "bottom",
+    legend.direction = "horizontal"
+  )
+```
+
+### Interpretation
+
+The three highest death rates for "large" counties (population greater than 1,000,000) are all within the New York City metro area. Three of the four lowest death rates for "large" counties are in the San Francisco metro area. Differences reflect a combination of demographic factors, healthcare access, timing of surges, and variation in local reporting practices.
+
+
+# Statistical Model
+
+## Negative Binomial Regression of Daily New Deaths
+
+Daily death counts are overdispersed count data, making Negative Binomial regression the appropriate modelling method. The model includes a time index for long-term trend and month indicators for seasonality.
+
+```{r model}
+model_data <- national %>%
+  filter(new_deaths > 0) %>%
+  mutate(
+    day_index = as.numeric(date - min(date)),
+    Month     = factor(month(date))
+  )
+
+nb_model <- glm.nb(
+  new_deaths ~ day_index + Month,
+  data = model_data
+)
+
+summary(nb_model)
+```
+
+## Model Coefficients
+
+```{r coefficients}
+tidy(
+  nb_model,
+  exponentiate = TRUE,
+  conf.int     = TRUE
+)
+```
+
+### Predicted Trend
+
+```{r model plot, message=FALSE, warning=FALSE}
+model_data <- model_data %>%
+  mutate(predicted = predict(nb_model, type = "response"))
+
+ggplot(model_data,
+       aes(x = date)) +
+  geom_line(
+    aes(
+      y     = new_deaths,
+      color = "Observed"
+    ),
+    alpha = 0.4
+  ) +
+  geom_line(
+    aes(
+      y     = predicted,
+      color = "Negative Binomial Model"
+    ),
+    linewidth = 0.7
+  ) +
+  scale_color_manual(
+    values = c(
+      "Observed"                = "gray40",
+      "Negative Binomial Model" = "blue"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  scale_x_date(
+    breaks      = seq(as.Date("2020-01-01"), as.Date("2023-07-01"), by = "6 months"),
+    date_labels = "%b %Y"
+  ) +
+  labs(
+    title = "Observed and Predicted Daily US COVID-19 Deaths",
+    x     = "Date",
+    y     = "Daily Deaths"
+  )  +
+  theme(
+    legend.position   = "bottom",
+    legend.direction  = "horizontal"
+  )
+```
+
+### Interpretation
+
+`day_index` captures the long-term trend and month indicators account for seasonality. The model captures overall trend and season but not the sharp non-linear surges driven by surges from different COVID variants.
+
+
+# Limitations and Potential Bias
+
+Only reported deaths are included; unreported or wrongly classified deaths are not captured. Death attribution standards varied across states and over time, complicating comparisons. Negative daily values from bulk data corrections are clipped to zero. The model excludes vaccination rates, variant characteristics, and state policy differences, so results are descriptive rather than causal.
+
+
+# Conclusion
+
+This analysis examined US COVID-19 death data from January 2020 through March 2023.
+
+Key findings:
+
+- Deaths peaked in January 2021, with additional waves from the emergence of new COVID variants.
+- Among US counties with population ≥ 1 million, deaths per capita varied substantially; the five highest and five lowest rates reveal wide disparities in COVID-19 mortality burden. Counties making up New York City have experienced the highest death rate compared to other "large" counties, whereas the counties of the San Francisco area experienced the lowest.
+- A Negative Binomial regression modeled daily deaths as a function of time and seasonality.
+- Results should be interpreted cautiously given reporting inconsistencies and omitted variables.
